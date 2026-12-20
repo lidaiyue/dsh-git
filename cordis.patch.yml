@@ -1,0 +1,6 @@
+# dsh-git bundle patch: mounts the Git panel into any DSH
+# profile that lists this package in `dsh.profile.bundles`
+# (or installs it via `dsh plugin add`).
+- insert:
+    - id: dsh-git
+      name: '@lidaiyue/dsh-git'
