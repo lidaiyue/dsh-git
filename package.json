@@ -1,6 +1,6 @@
 {
   "name": "@lidaiyue/dsh-git",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Git panel for the DeepSeek Harness Web right column: branches and history, diffs, commit, pull, and push.",
   "type": "module",
   "engines": {
@@ -20,7 +20,8 @@
     "LICENSE"
   ],
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "dsh": {
     "bundle": {
