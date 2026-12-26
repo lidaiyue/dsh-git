@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -123,4 +123,119 @@ test("generateCommitMessage excludes secret files (.env, connection.json) from c
 test("request-trust fails closed on missing remoteAddress when socket is present", () => {
   assert.equal(remoteAddressAllowed({ socket: { remoteAddress: undefined } }), false);
   assert.equal(remoteAddressAllowed({ socket: { remoteAddress: "127.0.0.1" } }), true);
+});
+
+test("doRollback handles porcelain v2 A. and C. and verifies disk and git status", async () => {
+  const dir = await makeRepo();
+  try {
+    // Staged new file ("A.")
+    await writeFile(join(dir, "added.txt"), "brand new\n");
+    await runGit(dir, ["add", "added.txt"]);
+    const statusA = await runGit(dir, ["status", "--porcelain=v2"]);
+    assert.match(statusA, /^1 A\./m);
+
+    const rolledA = await doRollback(dir, ["added.txt"]);
+    assert.equal(rolledA.ok, true);
+    assert.deepEqual(rolledA.rolledBack, ["added.txt"]);
+    await assert.rejects(stat(join(dir, "added.txt")));
+    assert.equal(await runGit(dir, ["status", "--porcelain=v2"]), "");
+
+    // Staged copy ("C.") when copy detection is enabled (orig.txt must also be
+    // modified & staged for git status to report a copy entry without -C/-C).
+    await runGit(dir, ["config", "status.renames", "copies"]);
+    await runGit(dir, ["config", "diff.renames", "copies"]);
+    const baseBody = "line 1\nline 2\nline 3\nline 4\nline 5\n";
+    await writeFile(join(dir, "orig.txt"), baseBody);
+    await runGit(dir, ["add", "orig.txt"]);
+    await runGit(dir, ["commit", "-m", "add orig"]);
+
+    const updatedOrig = baseBody + "orig tweak\n";
+    await writeFile(join(dir, "orig.txt"), updatedOrig);
+    await writeFile(join(dir, "copy.txt"), baseBody);
+    await runGit(dir, ["add", "orig.txt", "copy.txt"]);
+    const statusC = await runGit(dir, ["status", "--porcelain=v2"]);
+    assert.match(statusC, /^2 C\./m);
+
+    const rolledC = await doRollback(dir, ["copy.txt"]);
+    assert.equal(rolledC.ok, true);
+    assert.deepEqual(rolledC.rolledBack, ["copy.txt"]);
+    await assert.rejects(stat(join(dir, "copy.txt")));
+    assert.equal(await readFile(join(dir, "orig.txt"), "utf8"), updatedOrig, "copy origin must stay intact");
+    assert.match(await runGit(dir, ["status", "--porcelain=v2"]), /^1 M\. .* orig\.txt$/m);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("doCommit includes rename orig pathspec when committing only the new path", async () => {
+  const dir = await makeRepo();
+  try {
+    await runGit(dir, ["mv", "a.txt", "renamed.txt"]);
+    const res = await doCommit(dir, "rename a to renamed", ["renamed.txt"]);
+    assert.equal(res.ok, true);
+    assert.equal(await runGit(dir, ["status", "--porcelain=v2"]), "");
+    const files = await runGit(dir, ["ls-tree", "--name-only", "HEAD"]);
+    assert.equal(files, "renamed.txt");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("doCommit via pathspec-from-file commits only literal glob-like filename", async () => {
+  const dir = await makeRepo();
+  try {
+    await writeFile(join(dir, "report[1].txt"), "pick me\n");
+    await writeFile(join(dir, "report1.txt"), "leave me\n");
+    const res = await doCommit(dir, "add report[1]", ["report[1].txt"]);
+    assert.equal(res.ok, true);
+    const files = await runGit(dir, ["ls-tree", "--name-only", "HEAD"]);
+    assert.deepEqual(files.split("\n").sort(), ["a.txt", "report[1].txt"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("doInit initializes repository through symlinked cwd", async () => {
+  const base = await mkdtemp(join(tmpdir(), "dsh-git-symlink-init-"));
+  try {
+    const realDir = join(base, "real");
+    const linkDir = join(base, "link");
+    await mkdir(realDir, { recursive: true });
+    await symlink(realDir, linkDir);
+
+    const first = await doInit(linkDir);
+    assert.equal(first.ok, true);
+    assert.equal(first.created, true);
+    const second = await doInit(realDir);
+    assert.equal(second.ok, true);
+    assert.equal(second.created, false);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("loadShow parses merge commits with -m --first-parent and NUL-delimited special names", async () => {
+  const dir = await makeRepo();
+  try {
+    const special = "tab\tquote\"back\\space.txt";
+    await runGit(dir, ["checkout", "-b", "feat"]);
+    await writeFile(join(dir, special), "from branch\n");
+    await runGit(dir, ["add", special]);
+    await runGit(dir, ["commit", "-m", "add special"]);
+    await runGit(dir, ["checkout", "-"]);
+    await writeFile(join(dir, "main.txt"), "from main\n");
+    await runGit(dir, ["add", "main.txt"]);
+    await runGit(dir, ["commit", "-m", "main change"]);
+    await runGit(dir, ["merge", "--no-ff", "feat", "-m", "merge feat"]);
+
+    const mergeHash = await runGit(dir, ["rev-parse", "HEAD"]);
+    const shown = await loadShow(dir, mergeHash);
+    assert.equal(shown.ok, true);
+    assert.ok(shown.files.some((f) => f.path === special), "merge show should include special filename");
+
+    const bad = await loadShow(dir, "deadbeef");
+    assert.equal(bad.ok, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
