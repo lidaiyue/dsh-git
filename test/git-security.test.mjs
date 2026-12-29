@@ -460,3 +460,163 @@ test("createWorkspaceGate fails closed even when DSH_IDEA_OPEN_CWD=1", async () 
     else process.env.DSH_IDEA_OPEN_CWD = prev;
   }
 });
+
+test("createWorkspaceGate reads v0.4 workspaceRegistry.environments resources and mainDirectory", async () => {
+  const mainDir = await mkdtemp(join(tmpdir(), "dsh-git-env-main-"));
+  const extraDir = await mkdtemp(join(tmpdir(), "dsh-git-env-extra-"));
+  const outsideDir = await mkdtemp(join(tmpdir(), "dsh-git-env-out-"));
+  try {
+    const registry = {
+      list: () => [{ defaultEnvironmentId: "env-1" }, { defaultEnvironmentId: "env-2" }],
+      environments: {
+        get: (id) => (id === "env-1"
+          ? { resources: [{ kind: "dir", path: mainDir }, { kind: "dir", path: extraDir }] }
+          : undefined),
+        mainDirectory: (id) => (id === "env-2" ? mainDir : undefined)
+      }
+    };
+    const gate = createWorkspaceGate({ get: (k) => (k === "workspaceRegistry" ? registry : undefined) });
+    assert.deepEqual(await gate.check(mainDir), { ok: true });
+    assert.deepEqual(await gate.check(extraDir), { ok: true });
+    assert.deepEqual(await gate.check(outsideDir), { ok: false, error: "cwd-not-workspace" });
+  } finally {
+    await rm(mainDir, { recursive: true, force: true });
+    await rm(extraDir, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("request-trust accepts v0.4 colon-style uninjected connection:authentication error fallback", () => {
+  const loopbackReq = {
+    headers: { host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000" },
+    socket: { remoteAddress: "127.0.0.1" }
+  };
+  const colonCtx = {
+    get(name) {
+      if (name === "connection") {
+        return { admit() { throw new Error('cannot get property "connection:authentication" without inject'); } };
+      }
+      return undefined;
+    }
+  };
+  const dotCtx = {
+    get(name) {
+      if (name === "connection") {
+        return { admit() { throw new Error('cannot get property "connection.authentication" without inject'); } };
+      }
+      return undefined;
+    }
+  };
+  assert.equal(requestTrustDecision(loopbackReq, colonCtx), true);
+  assert.equal(requestTrustDecision(loopbackReq, dotCtx), true);
+});
+
+test("dsh-git auxiliaryModel integration resolves auxiliary route and falls back when throwing", async () => {
+  const { apply } = await import("../lib/git/index.js");
+  const repoDir = await makeRepo();
+  try {
+    await writeFile(join(repoDir, "a.txt"), "changed line\n");
+    const routes = new Map();
+    const seen = [];
+    let shouldThrow = false;
+    let boundDescriptor;
+    let resolveCalls = 0;
+    const resolvedRoutes = [];
+    const ctx = {
+      get(key) {
+        if (key === "workspaceRegistry") return { list: () => [{ defaultEnvironmentId: "env-1" }], environments: { mainDirectory: () => repoDir } };
+        if (key === "agentDefaultModel") return { currentSelection: () => ({ provider: "fallback-prov", model: "fallback-model" }) };
+        return undefined;
+      },
+      inject(names, cb) {
+        if (names.includes("llm")) {
+          cb({
+            llm: {
+              async *stream(opts) {
+                seen.push({ provider: opts.provider, model: opts.model });
+                yield { type: "text-delta", text: "chore: update a.txt" };
+                yield { type: "finish", reason: "stop" };
+              }
+            },
+            effect(fn) { fn(); }
+          });
+        } else if (names.includes("auxiliaryModel")) {
+          class FakeAux {
+            static bindSlot(_ctx, descriptor) {
+              boundDescriptor = descriptor;
+              return {
+                async resolve(primary) {
+                  resolveCalls += 1;
+                  if (shouldThrow) throw new Error("aux unavailable");
+                  const route = { provider: "aux-prov", model: "aux-model" };
+                  resolvedRoutes.push({ route, primary: typeof primary === "function" ? primary() : primary });
+                  return { route };
+                }
+              };
+            }
+          }
+          cb({ auxiliaryModel: new FakeAux(), effect(fn) { fn(); } });
+        } else if (names.includes("webServer")) {
+          cb({
+            effect(fn) { fn(); },
+            webServer: { register(r) { routes.set(r.path, r.handler); return () => {}; } }
+          });
+        }
+      }
+    };
+    const gate = createWorkspaceGate(ctx);
+    apply(ctx, gate);
+    assert.equal(boundDescriptor.id, "git-commit-message");
+    assert.equal(boundDescriptor.defaultModel, "auxiliary");
+    const handler = routes.get("/plugins/dsh-git/git/generate-message");
+    assert.equal(typeof handler, "function");
+
+    const callRoute = async () => {
+      const req = new EventEmitter();
+      req.method = "POST";
+      req.url = "/plugins/dsh-git/git/generate-message";
+      req.socket = { remoteAddress: "127.0.0.1" };
+      req.headers = { "content-type": "application/json", host: "127.0.0.1:3080", "sec-fetch-site": "same-origin" };
+      req.pause = () => {};
+      req.destroy = () => {};
+      return new Promise((resolve) => {
+        let buf = "";
+        const res = new EventEmitter();
+        res.writableEnded = false;
+        res.writeHead = () => {};
+        res.write = (chunk) => { buf += String(chunk); };
+        res.end = (chunk) => { if (chunk) buf += String(chunk); res.writableEnded = true; resolve(buf); };
+        handler(req, res);
+        setImmediate(() => {
+          req.emit("data", Buffer.from(JSON.stringify({ cwd: repoDir })));
+          req.emit("end");
+        });
+      });
+    };
+
+    const out1 = await callRoute();
+    assert.equal(resolveCalls, 1);
+    assert.deepEqual(resolvedRoutes[0], {
+      route: { provider: "aux-prov", model: "aux-model" },
+      primary: { provider: "fallback-prov", model: "fallback-model" }
+    });
+    if (out1.includes('"ok":true')) {
+      assert.deepEqual(seen[0], { provider: "aux-prov", model: "aux-model" });
+    } else {
+      assert.match(out1, /dsh-llm-unavailable/);
+    }
+
+    shouldThrow = true;
+    const out2 = await callRoute();
+    assert.equal(resolveCalls, 2);
+    if (out2.includes('"ok":true')) {
+      assert.deepEqual(seen[1], { provider: "fallback-prov", model: "fallback-model" });
+    } else {
+      // Must fall back cleanly instead of failing with the auxiliaryModel error.
+      assert.match(out2, /dsh-llm-unavailable/);
+      assert.doesNotMatch(out2, /aux unavailable/);
+    }
+  } finally {
+    await rm(repoDir, { recursive: true, force: true });
+  }
+});

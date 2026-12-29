@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Git 面板",
+    "description": "DSH 右栏 Git 管理面板：支持多仓库分支树、提交历史、Diff 预览、提交、拉取与推送。"
+  }
+}

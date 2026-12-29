@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Git Panel",
+    "description": "Git panel for the DSH Web right column: branches, history, diffs, commit, pull, and push."
+  }
+}
